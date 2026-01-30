@@ -1,27 +1,62 @@
-
 import os
 import json
 import time
 import re
 import requests
-import cohere
-import os
 from dotenv import load_dotenv
 from bson import ObjectId
 from datetime import datetime
+# --- HexStrike MCP RPC wrapper (Primary LLM backend) ---
+HEXSTRIKE_MCP_URL = os.getenv("HEXSTRIKE_MCP_URL", "").strip() or None
+HEXSTRIKE_MCP_API_KEY = os.getenv("HEXSTRIKE_MCP_API_KEY", "").strip() or None
 
+class HexStrikeRPCClient:
+    def __init__(self, base_url: str, api_key: str = None, timeout: int = 30):
+        self.base_url = base_url.rstrip("/") if base_url else None
+        self.api_key = api_key
+        self.timeout = timeout
 
-def sanitize(obj):
-    """Recursively convert MongoDB-specific types to JSON-serializable values."""
-    if isinstance(obj, ObjectId):
-        return str(obj)
-    if isinstance(obj, datetime):
-        return obj.isoformat()
-    if isinstance(obj, dict):
-        return {k: sanitize(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [sanitize(v) for v in obj]
-    return obj
+    def safe_post(self, endpoint: str, json_data: dict):
+        if not self.base_url:
+            raise RuntimeError("HEXSTRIKE_MCP_URL not configured")
+        url = f"{self.base_url.rstrip('/')}/{endpoint.lstrip('/')}"
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        resp = requests.post(url, json=json_data, headers=headers, timeout=self.timeout)
+        resp.raise_for_status()
+        try:
+            return resp.json()
+        except Exception:
+            return {"success": False, "error": "invalid_json_response", "raw": resp.text}
+
+# Initialize HexStrike MCP client (Primary LLM backend)
+hexstrike_rpc_client = None
+if HEXSTRIKE_MCP_URL:
+    try:
+        hexstrike_rpc_client = HexStrikeRPCClient(HEXSTRIKE_MCP_URL, HEXSTRIKE_MCP_API_KEY)
+    except Exception:
+        hexstrike_rpc_client = None
+
+def call_cohere_chat(message_text, temperature=0.3, max_tokens=500):
+    """
+    LLM caller using HexStrike MCP RPC (Primary backend).
+    Returns plain text response (string).
+    """
+    if not hexstrike_rpc_client:
+        raise RuntimeError("HexStrike MCP not configured: set HEXSTRIKE_MCP_URL and HEXSTRIKE_MCP_API_KEY in environment")
+    
+    payload = {"prompt": message_text, "temperature": temperature, "max_tokens": max_tokens}
+    try:
+        resp = hexstrike_rpc_client.safe_post("api/llm/chat", payload)
+        if isinstance(resp, dict):
+            if resp.get("success"):
+                return resp.get("response") or resp.get("text") or ""
+            return resp.get("response") or resp.get("text") or json.dumps(resp)
+        return str(resp)
+    except Exception as e:
+        raise RuntimeError(f"HexStrike MCP error: {e}")
+
 
 # Try loading .env from several likely locations so the project works
 # whether run locally or inside the container. Order:
@@ -44,24 +79,11 @@ for p in dotenv_candidates:
     except Exception:
         continue
 
-# Get API key from environment
-cohere_api_key = os.getenv("COHERE_API_KEY")
-
-if not cohere_api_key:
+# Verify HexStrike MCP is configured
+if not HEXSTRIKE_MCP_URL:
     raise ValueError(
-        "⚠️ Missing COHERE_API_KEY in environment — set COHERE_API_KEY in environment or Backend/.env"
+        "⚠️ Missing HEXSTRIKE_MCP_URL in environment — set HEXSTRIKE_MCP_URL and HEXSTRIKE_MCP_API_KEY in environment or Backend/.env"
     )
-
-
-# Try to determine which version of Cohere client we have
-try:
-    # Try v2 client first
-    client = cohere.ClientV2(api_key=cohere_api_key)
-    COHERE_V2 = True
-except:
-    # Fall back to v1 client
-    client = cohere.Client(cohere_api_key)
-    COHERE_V2 = False
 
 # === TERMINATION CONFIGURATION ===
 MAX_SCAN_DEPTH = 3  # Maximum recursion depth
@@ -216,9 +238,9 @@ def get_cve_info(tech_stack):
                     break  # Don't retry on other errors
                     
             except requests.Timeout:
-                print(f"  ⏱️ Timeout fetching CVEs for {cleaned_tech}, attempt {attempt + 1}/{max_retries}")
+                print(f"  ⏱️ Timeout fetching CVEs for {clean_tech}, attempt {attempt + 1}/{max_retries}")
             except Exception as e:
-                print(f"  ❌ Error fetching CVEs for {cleaned_tech}: {str(e)}")
+                print(f"  ❌ Error fetching CVEs for {clean_tech}: {str(e)}")
                 break  # Don't retry on unexpected errors
 
         if len(final_results) >= total_limit:
@@ -231,45 +253,33 @@ def get_cve_info(tech_stack):
 # === Helper function to call Cohere API ===
 def call_cohere_chat(message_text, temperature=0.3, max_tokens=500):
     """Helper function to handle both v1 and v2 Cohere API calls"""
-    try:
-        if COHERE_V2:
-            # V2 API uses messages format - use valid 2026 model
-            models_to_try = ["command-r-plus-08-2024"]
-            
-            for model in models_to_try:
-                try:
-                    response = client.chat(
-                        model=model,
-                        messages=[{"role": "user", "content": message_text}],
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
-                    print(f"✅ Successfully used model: {model}")
-                    return response.message.content[0].text
-                except Exception as model_error:
-                    print(f"⚠️ Model {model} failed: {model_error}")
-                    continue
-            raise RuntimeError("All models failed in V2 API")
-        else:
-            # V1 API uses different parameters - use valid 2026 model
-            models_to_try = ["command-r-plus-08-2024"]
-            
-            for model in models_to_try:
-                try:
-                    response = client.chat(
-                        model=model,
-                        message=message_text,
-                        temperature=temperature,
-                        max_tokens=max_tokens
-                    )
-                    print(f"✅ Successfully used model: {model}")
-                    return response.text
-                except Exception as model_error:
-                    print(f"⚠️ Model {model} failed: {model_error}")
-                    continue
-            raise RuntimeError("All models failed in V1 API")
-    except Exception as e:
-        raise RuntimeError(f"Cohere API call failed: {e}")
+    # Prefer HexStrike MCP
+    if hexstrike_rpc_client:
+        payload = {"prompt": message_text, "temperature": temperature, "max_tokens": max_tokens}
+        try:
+            resp = hexstrike_rpc_client.safe_post("api/llm/chat", payload)
+            if isinstance(resp, dict):
+                if resp.get("success"):
+                    return resp.get("response") or resp.get("text") or ""
+                return resp.get("response") or resp.get("text") or json.dumps(resp)
+            return str(resp)
+        except Exception:
+            # if MCP fails, try Cohere fallback below
+            pass
+
+    # Cohere fallback (if available)
+    if client:
+        try:
+            if COHERE_V2:
+                out = client.generate(model="command-xlarge-nightly", prompt=message_text, max_tokens=max_tokens, temperature=temperature)
+                return out.generations[0].text if getattr(out, "generations", None) else str(out)
+            else:
+                resp = client.chat(messages=[{"role": "user", "content": message_text}], temperature=temperature, max_tokens=max_tokens)
+                return getattr(resp, "text", None) or (resp.generations[0].text if getattr(resp, "generations", None) else str(resp))
+        except Exception as e:
+            raise RuntimeError(f"LLM backend error: {e}")
+
+    raise RuntimeError("No LLM backend available: set HEXSTRIKE_MCP_URL or COHERE_API_KEY")
 
 
 # === Helper to expand generic risk test suggestions into concrete, levelled commands ===
