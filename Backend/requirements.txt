@@ -13,4 +13,5 @@ flask-mail
 celery==5.3.1
 redis==5.0.1
 pytz
+cohere
 

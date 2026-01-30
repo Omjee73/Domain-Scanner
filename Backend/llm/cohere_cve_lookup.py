@@ -6,9 +6,17 @@ import requests
 from dotenv import load_dotenv
 from bson import ObjectId
 from datetime import datetime
-# --- HexStrike MCP RPC wrapper (Primary LLM backend) ---
+# --- HexStrike MCP RPC wrapper (Primary) + optional Cohere fallback ---
 HEXSTRIKE_MCP_URL = os.getenv("HEXSTRIKE_MCP_URL", "").strip() or None
 HEXSTRIKE_MCP_API_KEY = os.getenv("HEXSTRIKE_MCP_API_KEY", "").strip() or None
+COHERE_API_KEY = os.getenv("COHERE_API_KEY", "").strip() or None
+
+# Try to import cohere (optional for fallback)
+try:
+    import cohere
+    COHERE_AVAILABLE = True
+except ImportError:
+    COHERE_AVAILABLE = False
 
 class HexStrikeRPCClient:
     def __init__(self, base_url: str, api_key: str = None, timeout: int = 30):
@@ -38,24 +46,54 @@ if HEXSTRIKE_MCP_URL:
     except Exception:
         hexstrike_rpc_client = None
 
+# Initialize Cohere client (Fallback LLM backend)
+cohere_client = None
+COHERE_V2 = False
+if COHERE_API_KEY and COHERE_AVAILABLE:
+    try:
+        cohere_client = cohere.ClientV2(api_key=COHERE_API_KEY)
+        COHERE_V2 = True
+    except Exception:
+        try:
+            cohere_client = cohere.Client(COHERE_API_KEY)
+            COHERE_V2 = False
+        except Exception:
+            cohere_client = None
+
 def call_cohere_chat(message_text, temperature=0.3, max_tokens=500):
     """
-    LLM caller using HexStrike MCP RPC (Primary backend).
+    Unified LLM caller:
+     - Primary: HexStrike MCP RPC when HEXSTRIKE_MCP_URL is configured
+     - Fallback: Cohere client if HexStrike MCP is unavailable
     Returns plain text response (string).
     """
-    if not hexstrike_rpc_client:
-        raise RuntimeError("HexStrike MCP not configured: set HEXSTRIKE_MCP_URL and HEXSTRIKE_MCP_API_KEY in environment")
+    # Try HexStrike MCP first
+    if hexstrike_rpc_client:
+        payload = {"prompt": message_text, "temperature": temperature, "max_tokens": max_tokens}
+        try:
+            resp = hexstrike_rpc_client.safe_post("api/llm/chat", payload)
+            if isinstance(resp, dict):
+                if resp.get("success"):
+                    return resp.get("response") or resp.get("text") or ""
+                return resp.get("response") or resp.get("text") or json.dumps(resp)
+            return str(resp)
+        except Exception as e:
+            print(f"⚠️ HexStrike MCP error: {e}, falling back to Cohere...")
+            # Fall through to Cohere fallback
     
-    payload = {"prompt": message_text, "temperature": temperature, "max_tokens": max_tokens}
-    try:
-        resp = hexstrike_rpc_client.safe_post("api/llm/chat", payload)
-        if isinstance(resp, dict):
-            if resp.get("success"):
-                return resp.get("response") or resp.get("text") or ""
-            return resp.get("response") or resp.get("text") or json.dumps(resp)
-        return str(resp)
-    except Exception as e:
-        raise RuntimeError(f"HexStrike MCP error: {e}")
+    # Fallback to Cohere if HexStrike MCP unavailable
+    if cohere_client:
+        try:
+            if COHERE_V2:
+                out = cohere_client.generate(model="command-xlarge-nightly", prompt=message_text, max_tokens=max_tokens, temperature=temperature)
+                return out.generations[0].text if getattr(out, "generations", None) else str(out)
+            else:
+                resp = cohere_client.chat(messages=[{"role": "user", "content": message_text}], temperature=temperature, max_tokens=max_tokens)
+                return getattr(resp, "text", None) or (resp.generations[0].text if getattr(resp, "generations", None) else str(resp))
+        except Exception as e:
+            raise RuntimeError(f"Cohere API error: {e}")
+    
+    raise RuntimeError("No LLM backend available: set HEXSTRIKE_MCP_URL (preferred) or COHERE_API_KEY (fallback)")
 
 
 # Try loading .env from several likely locations so the project works
@@ -79,11 +117,16 @@ for p in dotenv_candidates:
     except Exception:
         continue
 
-# Verify HexStrike MCP is configured
-if not HEXSTRIKE_MCP_URL:
+# Verify at least one LLM backend is configured
+if not HEXSTRIKE_MCP_URL and not COHERE_API_KEY:
     raise ValueError(
-        "⚠️ Missing HEXSTRIKE_MCP_URL in environment — set HEXSTRIKE_MCP_URL and HEXSTRIKE_MCP_API_KEY in environment or Backend/.env"
+        "⚠️ No LLM backend configured — set HEXSTRIKE_MCP_URL (preferred) or COHERE_API_KEY (fallback) in environment"
     )
+
+if HEXSTRIKE_MCP_URL:
+    print("✅ HexStrike MCP is configured (Primary backend)")
+elif COHERE_API_KEY:
+    print("✅ Cohere API is configured (Fallback backend)")
 
 # === TERMINATION CONFIGURATION ===
 MAX_SCAN_DEPTH = 3  # Maximum recursion depth
