@@ -1,23 +1,28 @@
-# import subprocess
-# import os
-# import json
-# import datetime
-# import uuid
-# from .tool_executor import run_command
-# import pytz  # ✅ For timezone support in Python 3.8
-# from llm.cohere_cve_lookup import get_cve_info,get_risk_score_and_suggestions,get_next_commands
-# import io
-# import contextlib
+import subprocess
+import os
+import json
+import datetime
+import uuid
+import pytz
+import io
+import contextlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import threading
+from llm.cohere_cve_lookup import get_cve_info, get_risk_score_and_suggestions, get_next_commands
 
-# # Constant for IST
-# IST = pytz.timezone("Asia/Kolkata")
+# Constant for IST
+IST = pytz.timezone("Asia/Kolkata")
 
-# def log(message, level="info"):
-#     ist_time = datetime.datetime.now(IST).isoformat()
-#     return f"data: {json.dumps({ 'type': 'log', 'message': message, 'level': level, 'timestamp': ist_time })}\n\n"
+# Thread-safe queue for streaming results
+results_lock = threading.Lock()
 
-# def result(data):
-#     return f"data: {json.dumps(data)}\n\n"
+def log(message, level="info"):
+    ist_time = datetime.datetime.now(IST).isoformat()
+    return f"data: {json.dumps({'type': 'log', 'message': message, 'level': level, 'timestamp': ist_time})}\n\n"
+
+def result(data):
+    return f"data: {json.dumps(data)}\n\n"
+
 
 # def execute_commands_recursively(commands, context_data, depth, max_depth, scan_id, subdomain_index, total_subdomains,row):
 #     """
@@ -625,14 +630,51 @@ def run_subfinder_dnsx_httpx_stream(domain, collection):
             yield log("⚠️ No subdomains found.", "warn")
             return
 
-        for i, sub in enumerate(subdomains, 1):
-            row = {
-                "scan_id": scan_id,
-                "subdomain": sub,
-                "subfinder_found": True,
-                "domain": domain,
-                "scanned_at": datetime.datetime.now(IST).isoformat()
+        # 🚀 PARALLEL SCANNING: Use ThreadPoolExecutor for concurrent subdomain processing
+        max_workers = min(5, len(subdomains))  # Use 5 parallel workers or fewer if less subdomains
+        yield log(f"⚡ Starting PARALLEL scanning with {max_workers} concurrent workers", "info")
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            # Submit all subdomain processing tasks
+            futures = {
+                executor.submit(process_single_subdomain, sub, i, len(subdomains), scan_id, domain, collection, dnsx, httpx, nuclei): (i, sub)
+                for i, sub in enumerate(subdomains, 1)
             }
+
+            # Process results as they complete (not in order)
+            completed = 0
+            for future in as_completed(futures):
+                completed += 1
+                index, subdomain = futures[future]
+                
+                try:
+                    success, row, logs = future.result()
+                    
+                    # Stream all logs from this subdomain
+                    for log_msg in logs:
+                        yield log_msg
+                    
+                    if success:
+                        # Normalize and store results
+                        row = normalize_scan_row(row)
+                        collection.insert_one(row)
+                        row_to_send = dict(row)
+                        row_to_send.pop("_id", None)
+                        yield log(f"✅ [{completed}/{len(subdomains)}] Stored complete results: {subdomain}", "success")
+                        yield result(row_to_send)
+                    else:
+                        yield log(f"⚠️ [{completed}/{len(subdomains)}] Partial results for {subdomain}", "warn")
+                        # Still save partial results
+                        if row:
+                            collection.insert_one(row)
+                            row_to_send = dict(row)
+                            row_to_send.pop("_id", None)
+                            yield result(row_to_send)
+                
+                except Exception as e:
+                    yield log(f"❌ [{completed}/{len(subdomains)}] Error processing {subdomain}: {str(e)}", "error")
+
+
 
             dnsx_proc = subprocess.run(
                 [dnsx, "-silent", "-json"],
