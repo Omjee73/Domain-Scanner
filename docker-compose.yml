@@ -66,6 +66,7 @@ services:
     environment:
       - MONGO_URI=mongodb://mongo:27017/
       - CELERY_BROKER_URL=redis://redis:6379/0
+      - C_FORCE_ROOT=true
     restart: unless-stopped
 
   celery-beat:
@@ -85,6 +86,7 @@ services:
     environment:
       - MONGO_URI=mongodb://mongo:27017/
       - CELERY_BROKER_URL=redis://redis:6379/0
+      - C_FORCE_ROOT=true
     restart: unless-stopped
 
   zap:

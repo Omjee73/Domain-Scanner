@@ -24,12 +24,14 @@ export const Terminal: React.FC<TerminalProps> = ({ logs, isOpen, onClose, onMin
               <button
                 onClick={onClose}
                 className="w-3 h-3 bg-red-500 hover:bg-red-600 rounded-full flex items-center justify-center transition-colors"
+                title="Close terminal window"
               >
                 <X size={8} className="text-red-900" />
               </button>
               <button
                 onClick={onMinimize}
                 className="w-3 h-3 bg-yellow-500 hover:bg-yellow-600 rounded-full flex items-center justify-center transition-colors"
+                title="Minimize terminal"
               >
                 <Minimize2 size={6} className="text-yellow-900" />
               </button>
